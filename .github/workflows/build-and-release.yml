@@ -34,8 +34,33 @@ jobs:
         with:
           ref: 'master'
 
+      # Builds must use this Hugo: call hugo directly, not via npm run/npx (hugo-extended downloads its own).
+      # This repo has no package-lock.json, so the version is hugo-extended's exact pin in package.json.
+      - name: Install Hugo
+        run: |
+          set -euo pipefail
+          version="$(jq -r '.devDependencies["hugo-extended"] // ""' package.json)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::package.json has no exact hugo-extended version: '${version}'"
+            exit 1
+          fi
+          archive="hugo_extended_${version}_linux-amd64.tar.gz"
+          checksums="hugo_${version}_checksums.txt"
+          release="https://github.com/gohugoio/hugo/releases/download/v${version}"
+          mkdir -p "${RUNNER_TEMP}/hugo/bin"
+          cd "${RUNNER_TEMP}/hugo"
+          curl -fsSL --retry 3 -o "$archive" "${release}/${archive}"
+          curl -fsSL --retry 3 -o "$checksums" "${release}/${checksums}"
+          expected="$(awk -v f="$archive" '$2 == f' "$checksums")"
+          if [ "$(printf '%s\n' "$expected" | grep -c .)" -ne 1 ]; then
+            echo "::error::${checksums} has no single entry for ${archive}"
+            exit 1
+          fi
+          printf '%s\n' "$expected" | sha256sum -c -
+          tar -xzf "$archive" -C bin hugo
+          echo "${RUNNER_TEMP}/hugo/bin" >> "$GITHUB_PATH"
+
       # Required: academy-theme is a Hugo module, so the build needs Go.
-      # 'make build-production' and 'make update-module' run check-go and fail fast without it.
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
@@ -47,8 +72,10 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install dependencies
-        run: make setup
+      # No lockfile, so npm install rather than npm ci; package-lock.json is gitignored.
+      # --ignore-scripts also skips hugo-extended's postinstall download; Hugo comes from the step above.
+      - name: Install Node dependencies
+        run: npm install --ignore-scripts --no-audit --no-fund
 
       - name: Conditionally update Hugo module based on orgId
         if: ${{ github.event.inputs.orgId != '' }}
@@ -71,8 +98,13 @@ jobs:
           echo "ACADEMY_NAME=${MODULE_PATH##*/}" >> $GITHUB_ENV
           echo "NOTES=Updated from academy-build workflow" >> $GITHUB_ENV
 
-          make update-module module="$MODULE" version="$VERSION"
-          make update-org-to-module-version orgId="$ORG_ID" version="$VERSION"
+          echo "Updating Hugo module: ${MODULE} to version ${VERSION}"
+          hugo mod get "${MODULE}@${VERSION}"
+
+          echo "Setting org ${ORG_ID} to module version ${VERSION}"
+          jq --arg orgId "$ORG_ID" --arg version "$VERSION" \
+            '.orgToModuleMapping[$orgId].version = $version' \
+            academy_config.json > tmp.json && mv tmp.json academy_config.json
 
       - name: Set default environment variables
         if: ${{ github.event.inputs.orgId == '' }}
@@ -87,7 +119,9 @@ jobs:
           echo "NOTES=${NOTES:-Build from academy-build workflow}" >> $GITHUB_ENV
 
       - name: Build Academy
-        run: make build-production
+        run: |
+          hugo version
+          hugo --cleanDestinationDir --minify --gc --baseURL "https://cloud.layer5.io/academy"
 
       - name: Pull changes from self master
         run: git pull origin master
